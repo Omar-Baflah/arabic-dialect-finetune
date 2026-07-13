@@ -1,0 +1,18 @@
+# Core
+torch>=2.3.0
+accelerate>=0.33.0
+
+# Needs a recent transformers build — the base model (google/gemma-4-12B-it)
+# uses the "gemma4_unified" architecture. If `from transformers import AutoModelForCausalLM`
+# errors with "unrecognized architecture", install from source instead:
+#   pip install --upgrade git+https://github.com/huggingface/transformers.git
+transformers>=4.46.0
+
+# Fine-tuning stack
+peft>=0.13.0
+trl>=0.11.0
+bitsandbytes>=0.44.0      # 4-bit QLoRA — Linux/NVIDIA only. Skip on Mac/no-GPU.
+datasets>=2.20.0
+huggingface_hub>=0.25.0
+sentencepiece
+protobuf
