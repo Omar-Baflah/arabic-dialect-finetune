@@ -1,18 +1,8 @@
-"""
-03_test_inference.py
+"""Run a fixed prompt set through the fine-tuned adapter to check dialect output.
 
-Loads ALLaM-7B-Instruct-preview with the trained LoRA adapter and runs a
-fixed prompt set, so you can eyeball whether the fine-tune actually moved the
-output into Najdi/Hijazi instead of MSA.
-
-Use --compare to run every prompt through the untuned base model as well.
-That side-by-side is the only honest way to tell "the model learned the
-dialect" from "the model always talked like this".
-
-    python 03_test_inference.py                 # adapter only
-    python 03_test_inference.py --compare       # base vs adapter
-    python 03_test_inference.py --no-system     # does it default to dialect
-                                                # with no system prompt at all?
+    python 03_test_inference.py              # adapter only
+    python 03_test_inference.py --compare    # base model vs adapter, side by side
+    python 03_test_inference.py --no-system  # without system prompts
 """
 
 import argparse

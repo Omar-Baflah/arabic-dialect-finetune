@@ -1,34 +1,12 @@
-"""
-02_train_lora.py
+"""LoRA fine-tune of ALLaM-7B-Instruct-preview on the data from 01_prepare_dataset.py.
 
-LoRA fine-tune of ALLaM-7B-Instruct-preview on the Saudi-dialect chat data
-produced by 01_prepare_dataset.py.
+Loss is on the assistant turn only: ALLaM's Llama-2 chat template has no
+{% generation %} markers, so instead of assistant_only_loss each example is
+converted to TRL's prompt-completion format, where the prompt is masked.
+Precision is picked from GPU memory (bf16 LoRA on 40 GB+, 4-bit QLoRA below).
 
---------------------------------------------------------------------------
-Why this is shaped the way it is
---------------------------------------------------------------------------
-* Base model: humain-ai/ALLaM-7B-Instruct-preview -- LlamaForCausalLM,
-  7B params, vocab 64000, max_position_embeddings 4096, bf16, Apache-2.0.
-  Plain Llama architecture, so nothing exotic is needed to train it.
-
-* Loss on the answer only. ALLaM's chat template is Llama-2 style
-  (`<s> [INST] ... [/INST] answer </s>`, system prompt inside `<<SYS>>`) and
-  does NOT contain the `{% generation %}` / `{% endgeneration %}` markers that
-  TRL's `assistant_only_loss=True` requires. Rather than patch the template,
-  this script converts each example to TRL's *conversational prompt-completion*
-  format ({"prompt": [...], "completion": [...]}), for which TRL masks the
-  prompt tokens automatically (`completion_only_loss` defaults to True). Same
-  result, nothing to break when the template changes upstream.
-
-* ALLaM ships no pad token. It is set to <unk> rather than </s> so that
-  padding can never be confused with a real end-of-turn during training.
-
-* Precision is chosen from the GPU: bf16 LoRA on a 40GB+ card (A100/H100),
-  4-bit QLoRA below that. Override with --4bit / --bf16.
-
-Run:
-    python 02_train_lora.py                  # full run, auto config
-    python 02_train_lora.py --max-train 500  # 2-minute smoke test first
+    python 02_train_lora.py --max-train 500   # smoke test
+    python 02_train_lora.py                   # full run
 """
 
 import argparse
