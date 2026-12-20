@@ -1,56 +1,17 @@
-"""
-01_prepare_dataset.py
+"""Build chat-formatted SFT data from the raw Saudi-dialect corpus.
 
-Turns the collected Saudi-dialect corpus (data/raw/*.json) into chat-formatted
-SFT data for fine-tuning ALLaM-7B-Instruct-preview, plus a raw-text file for
-optional continued pretraining.
+Reads data/raw/*.json and writes to data/:
+  train.jsonl, val.jsonl   {"messages": [...], "meta": {...}}
+  pretrain.jsonl           {"text": ...} unique clean utterances (optional, unused by training)
+  stats.json               counts of what was kept and dropped
 
---------------------------------------------------------------------------
-What the raw schema actually is
---------------------------------------------------------------------------
-Every record looks like:
+The corpus mixes two record types under one schema:
+  - lexicon entries: `word` is a headword; meaning/synonyms/examples become Q&A pairs.
+  - turn entries: `word` is an utterance and `examples` are its neighbouring turns
+    ([previous, next] with two examples, [next] with one), which gives real
+    prompt/response pairs. See the README for how the ordering was checked.
 
-  {"word": ..., "word_key": ..., "concept_id": ..., "meaning": ...,
-   "msa_synonyms": [...], "dialects": [...], "local_dialects": [...],
-   "examples": [...], "related_words": [...], "register": ...}
-
-but the corpus holds TWO different kinds of record under that one schema:
-
-1. LEXICON entries (~780). `word` is a real headword (1-3 tokens), `meaning`
-   /`msa_synonyms`/`related_words` are filled in, and `examples` are usage
-   sentences that contain the headword (78% of them literally do).
-
-2. TURN entries (~60k). `word` is a whole utterance pulled out of a
-   conversation, and `examples` are its NEIGHBOURING TURNS from the same
-   conversation -- not usage examples. `examples` never contains the
-   headword text for these (0%).
-
-   The neighbour ordering was verified statistically over 29k records:
-     - 2 examples -> [previous turn, word, next turn]
-       greeting openers land in examples[0] 3.2% of the time vs 1.0% for
-       `word` and 0.16% for examples[1]; questions decay 29% -> 22% -> 18%
-       across the same three slots.
-     - 1 example  -> [word, next turn]
-       examples[0] opens with an acknowledgement ("ايوه"/"صح"/"والله"...)
-       32.6% of the time vs 8.9% for `word`, i.e. it is the reply.
-
-   That ordering is what makes real (prompt, response) pairs possible; it is
-   the whole reason this script produces ~69k dialogue examples instead of
-   just a pile of unpaired sentences.
-
---------------------------------------------------------------------------
-Output (all UTF-8 JSONL in ./data)
---------------------------------------------------------------------------
-  train.jsonl / val.jsonl   {"messages": [...], "meta": {...}}
-  pretrain.jsonl            {"text": ...}  -- every clean dialect utterance,
-                            for optional continued pretraining. Not used by
-                            02_train_lora.py by default.
-  stats.json                counts of what was kept/dropped and why.
-
-The chat template is NOT applied here. 02_train_lora.py applies ALLaM's own
-template (Llama-2 style: `<s> [INST] ... [/INST] answer </s>` with the system
-prompt wrapped in `<<SYS>>`) via tokenizer.apply_chat_template, so this file
-stays model-agnostic.
+No chat template is applied here; 02_train_lora.py uses the model's own template.
 """
 
 import argparse
@@ -89,7 +50,7 @@ BOILERPLATE = re.compile(
     "|منقول من|القنوات الناقلة|اضغط هنا|حقوق النشر|منتدى|http|www\\."
 )
 TATWEEL = re.compile("ـ+")
-CONTROL = re.compile("[​-‏‪-‮﻿]")
+CONTROL = re.compile("[​-‏‪-‮﻿]")  # zero-width and bidi marks
 WS = re.compile(r"\s+")
 
 SYSTEM_PROMPTS = {
@@ -180,6 +141,43 @@ def build(user, assistant, dialect, rng, task, source):
     messages.append({"role": "assistant", "content": assistant})
     return {"messages": messages,
             "meta": {"task": task, "dialect": dialect, "source": source}}
+
+
+def split_by_conversation(grouped, rng, val_fraction):
+    """Split (examples, utterance_keys) groups into train/val by conversation.
+
+    The corpus stores overlapping windows of one conversation, so an utterance
+    can be the target in one record and the prompt in the next. Groups that
+    share any utterance are merged with union-find, and whole clusters go to
+    one side, so no utterance appears in both train and val.
+    Returns (train, val, number_of_clusters).
+    """
+    parent = {}
+
+    def find(x):
+        parent.setdefault(x, x)
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for _group, keys in grouped:
+        keys = list(keys)
+        for key in keys[1:]:
+            ra, rb = find(keys[0]), find(key)
+            if ra != rb:
+                parent[ra] = rb
+
+    clusters = collections.defaultdict(list)
+    for group, keys in grouped:
+        clusters[find(next(iter(keys)))].extend(group)
+    clusters = list(clusters.values())
+
+    rng.shuffle(clusters)
+    n_val = max(1, int(len(clusters) * val_fraction))
+    val = [ex for c in clusters[:n_val] for ex in c]
+    train = [ex for c in clusters[n_val:] for ex in c]
+    return train, val, len(clusters)
 
 
 def load_records():
@@ -329,41 +327,7 @@ def main():
             made += 1
         drop["orphans_unused"] = len(orphans) - made
 
-    # --- split by CONVERSATION, not by record --------------------------------
-    # The corpus stores overlapping windows of the same conversation: record N
-    # yields (prev -> word) and record N+1 yields (word -> next). Splitting per
-    # record therefore leaks -- an utterance can be a training target in one
-    # window and a val target in the next. Records are clustered here with
-    # union-find over shared utterances, so a whole conversation lands on one
-    # side of the split.
-    parent = {}
-
-    def find(x):
-        parent.setdefault(x, x)
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
-    def union(a, b):
-        ra, rb = find(a), find(b)
-        if ra != rb:
-            parent[ra] = rb
-
-    for _group, keys in grouped:
-        keys = list(keys)
-        for key in keys[1:]:
-            union(keys[0], key)
-
-    clusters = collections.defaultdict(list)
-    for group, keys in grouped:
-        clusters[find(next(iter(keys)))].extend(group)
-    clusters = list(clusters.values())
-
-    rng.shuffle(clusters)
-    n_val = max(1, int(len(clusters) * VAL_FRACTION))
-    val = [ex for c in clusters[:n_val] for ex in c]
-    train = [ex for c in clusters[n_val:] for ex in c]
+    train, val, n_clusters = split_by_conversation(grouped, rng, VAL_FRACTION)
 
     def write(path, rows, key=None):
         with open(path, "w", encoding="utf-8") as f:
@@ -387,7 +351,7 @@ def main():
 
     stats = {
         "raw_records": len(records),
-        "conversation_clusters": len(clusters),
+        "conversation_clusters": n_clusters,
         "train_examples": len(train),
         "val_examples": len(val),
         "pretrain_lines": len(pretrain),
