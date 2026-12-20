@@ -1,18 +1,26 @@
-# Core
-torch>=2.3.0
-accelerate>=0.33.0
+# Verified against: transformers 5.14.1, trl 1.9.0, peft 0.19.1, datasets 5.0.0
+#
+# transformers >= 5.0 is a hard requirement of the scripts as written: v5
+# renamed the `torch_dtype` argument of from_pretrained() to `dtype`, which
+# 02/03/04 use. ALLaM itself only needs >= 4.40.1 if you rewrite that call.
+transformers>=5.0.0
+torch>=2.4.0
+accelerate>=1.0.0
 
-# Needs a recent transformers build — the base model (google/gemma-4-12B-it)
-# uses the "gemma4_unified" architecture. If `from transformers import AutoModelForCausalLM`
-# errors with "unrecognized architecture", install from source instead:
-#   pip install --upgrade git+https://github.com/huggingface/transformers.git
-transformers>=4.46.0
+# Fine-tuning stack. trl >= 1.9 for SFTConfig(max_length=..., packing=...)
+# and the `quantization_config` argument on SFTTrainer.
+trl>=1.9.0
+peft>=0.15.0
+datasets>=3.0.0
 
-# Fine-tuning stack
-peft>=0.13.0
-trl>=0.11.0
-bitsandbytes>=0.44.0      # 4-bit QLoRA — Linux/NVIDIA only. Skip on Mac/no-GPU.
-datasets>=2.20.0
-huggingface_hub>=0.25.0
+# 4-bit QLoRA path only (Linux/NVIDIA). Not needed for bf16 LoRA on an A100.
+bitsandbytes>=0.45.0
+
+# ALLaM uses a SentencePiece LlamaTokenizer.
 sentencepiece
 protobuf
+huggingface_hub>=0.26.0
+
+# Optional: `pip install flash-attn --no-build-isolation` if you want to run
+# 02_train_lora.py --packing (TRL's bfd packing enables padding-free
+# attention, which requires FlashAttention 2/3).
