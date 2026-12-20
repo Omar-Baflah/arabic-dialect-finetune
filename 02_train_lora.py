@@ -1,162 +1,220 @@
 """
 02_train_lora.py
 
-QLoRA fine-tune of the Gemma-4-12B community fine-tune on the dialect-
-conditioned PALM data produced by 01_prepare_dataset.py.
+LoRA fine-tune of ALLaM-7B-Instruct-preview on the Saudi-dialect chat data
+produced by 01_prepare_dataset.py.
 
-Why LoRA/QLoRA instead of a full fine-tune: this is a 12B-parameter model.
-A full fine-tune needs ~150GB+ VRAM (optimizer states etc). QLoRA trains a
-small set of adapter weights on top of a 4-bit-quantized frozen base model,
-which fits on a single 24GB GPU (RTX 3090/4090, A10, L4) and produces a
-small (~50-200MB) adapter file.
+--------------------------------------------------------------------------
+Why this is shaped the way it is
+--------------------------------------------------------------------------
+* Base model: humain-ai/ALLaM-7B-Instruct-preview -- LlamaForCausalLM,
+  7B params, vocab 64000, max_position_embeddings 4096, bf16, Apache-2.0.
+  Plain Llama architecture, so nothing exotic is needed to train it.
 
-BASE_MODEL below points at the *safetensors* build of the "heretic"
-(abliterated/uncensored) variant of the fine-tune you picked
-(llmfan46/gemma-4-12B-agentic-fable5-composer2.5-v2-3.5x-tau2-uncensored-heretic),
-not the GGUF repo — GGUF files cannot be used with transformers/peft for
-training. This variant has its refusal/safety training stripped, on top of
-the original base model already not being safety-aligned — add your own
-guardrails if you build anything user-facing on it.
+* Loss on the answer only. ALLaM's chat template is Llama-2 style
+  (`<s> [INST] ... [/INST] answer </s>`, system prompt inside `<<SYS>>`) and
+  does NOT contain the `{% generation %}` / `{% endgeneration %}` markers that
+  TRL's `assistant_only_loss=True` requires. Rather than patch the template,
+  this script converts each example to TRL's *conversational prompt-completion*
+  format ({"prompt": [...], "completion": [...]}), for which TRL masks the
+  prompt tokens automatically (`completion_only_loss` defaults to True). Same
+  result, nothing to break when the template changes upstream.
 
-Known risk: this checkpoint uses Gemma 4's new "gemma4_unified" architecture.
-It's recent, so:
-  - You need a transformers build that supports it (see requirements.txt).
-  - bitsandbytes 4-bit quantization support for brand-new architectures can
-    lag behind. If quantized loading fails, set LOAD_IN_4BIT = False below
-    and run in bf16 instead (needs ~28-30GB VRAM for the frozen base + LoRA,
-    e.g. a single A100 40GB, or rent one on RunPod/Lambda/Vast.ai).
+* ALLaM ships no pad token. It is set to <unk> rather than </s> so that
+  padding can never be confused with a real end-of-turn during training.
+
+* Precision is chosen from the GPU: bf16 LoRA on a 40GB+ card (A100/H100),
+  4-bit QLoRA below that. Override with --4bit / --bf16.
+
+Run:
+    python 02_train_lora.py                  # full run, auto config
+    python 02_train_lora.py --max-train 500  # 2-minute smoke test first
 """
 
+import argparse
+import json
 import os
-
-# Reduces allocator fragmentation from varying sequence lengths per batch on
-# a nearly-full 12GB card. Must be set before CUDA initializes.
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+import sys
 
 import torch
 from datasets import load_dataset
-from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
-from transformers import (
-    AutoModelForCausalLM,
-    AutoTokenizer,
-    BitsAndBytesConfig,
-)
+from peft import LoraConfig
+from transformers import AutoTokenizer, BitsAndBytesConfig
 from trl import SFTConfig, SFTTrainer
 
-BASE_MODEL = "llmfan46/gemma-4-12B-agentic-fable5-composer2.5-v2-3.5x-tau2-uncensored-heretic"
-OUTPUT_DIR = "gemma4-arabic-dialect-lora"
+if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
+    sys.stdout.reconfigure(encoding="utf-8")
 
-LOAD_IN_4BIT = True   # flip to False if bnb doesn't yet support gemma4_unified
-MAX_SEQ_LEN = 768   # p99 token length in this dataset is ~750; 2048 was wasted headroom
+BASE_MODEL = "humain-ai/ALLaM-7B-Instruct-preview"
+OUTPUT_DIR = "allam-saudi-dialect-lora"
+TRAIN_FILE = "data/train.jsonl"
+VAL_FILE = "data/val.jsonl"
+
+# Measured with ALLaM's own tokenizer over all 62,226 prepared examples
+# (template applied): median 66 tokens, p99 163, longest 242. 256 truncates
+# nothing at all, and short sequences are why this trains fast.
+MAX_LENGTH = 256
+# Block size used only when --packing is on; packing into 256-token blocks
+# would waste most of the benefit.
+PACKING_LENGTH = 1024
 NUM_EPOCHS = 2
-LEARNING_RATE = 2e-4
-PER_DEVICE_BATCH_SIZE = 1
-GRAD_ACCUM_STEPS = 16   # effective batch size = 16
-OPTIM = "paged_adamw_8bit"   # pages optimizer state to CPU RAM under memory pressure
+LEARNING_RATE = 1e-4      # LoRA wants ~1e-4, not the 2e-5 of a full fine-tune
+LORA_R = 32
+LORA_ALPHA = 64
+LORA_DROPOUT = 0.05
+TARGET_MODULES = ["q_proj", "k_proj", "v_proj", "o_proj",
+                  "gate_proj", "up_proj", "down_proj"]
 
 
-def load_base_model():
+def to_prompt_completion(example):
+    """messages -> TRL conversational prompt-completion, so TRL masks the
+    prompt and computes loss on the assistant turn only."""
+    messages = example["messages"]
+    return {"prompt": messages[:-1], "completion": messages[-1:]}
+
+
+def gpu_profile():
+    if not torch.cuda.is_available():
+        raise SystemExit("No CUDA device found. This script needs a GPU.")
+    name = torch.cuda.get_device_name(0)
+    gb = torch.cuda.get_device_properties(0).total_memory / 1024 ** 3
+    return name, gb
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--max-train", type=int, default=0,
+                    help="truncate the training set (smoke test)")
+    ap.add_argument("--epochs", type=float, default=NUM_EPOCHS)
+    ap.add_argument("--batch-size", type=int, default=0,
+                    help="per-device batch size (0 = pick from VRAM)")
+    ap.add_argument("--grad-accum", type=int, default=0,
+                    help="gradient accumulation steps (0 = pick from VRAM)")
+    ap.add_argument("--4bit", dest="four_bit", action="store_true",
+                    help="force 4-bit QLoRA")
+    ap.add_argument("--bf16", dest="force_bf16", action="store_true",
+                    help="force bf16 LoRA (no quantization)")
+    ap.add_argument("--packing", action="store_true",
+                    help="pack examples into full-length blocks. Faster, but "
+                         "TRL's bfd packing turns on padding-free attention, "
+                         "which needs FlashAttention 2/3 installed.")
+    ap.add_argument("--output-dir", default=OUTPUT_DIR)
+    args = ap.parse_args()
+
+    gpu_name, vram_gb = gpu_profile()
+    four_bit = args.four_bit or (vram_gb < 24 and not args.force_bf16)
+    # Sequences are ~66 tokens on average, so batches can be large.
+    batch_size = args.batch_size or (64 if vram_gb >= 70 else 32 if vram_gb >= 38 else 8)
+    grad_accum = args.grad_accum or (1 if vram_gb >= 70 else 2 if vram_gb >= 38 else 8)
+
+    print(f"GPU: {gpu_name} ({vram_gb:.0f} GB)")
+    print(f"Mode: {'4-bit QLoRA' if four_bit else 'bf16 LoRA'} | "
+          f"batch {batch_size} x grad_accum {grad_accum} "
+          f"= effective {batch_size * grad_accum}")
+
     tokenizer = AutoTokenizer.from_pretrained(BASE_MODEL)
     if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
+        # ALLaM defines <unk> but no pad token; using </s> as pad would blur
+        # the end-of-turn signal the model is supposed to learn.
+        tokenizer.pad_token = tokenizer.unk_token or tokenizer.eos_token
+    tokenizer.padding_side = "right"
 
-    if LOAD_IN_4BIT:
-        bnb_config = BitsAndBytesConfig(
+    dataset = load_dataset("json", data_files={"train": TRAIN_FILE,
+                                               "validation": VAL_FILE})
+    dataset = dataset.map(to_prompt_completion,
+                          remove_columns=dataset["train"].column_names)
+    if args.max_train:
+        dataset["train"] = dataset["train"].select(range(args.max_train))
+    print(f"Train: {len(dataset['train'])}  Val: {len(dataset['validation'])}")
+
+    quantization_config = None
+    if four_bit:
+        quantization_config = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type="nf4",
             bnb_4bit_compute_dtype=torch.bfloat16,
             bnb_4bit_use_double_quant=True,
         )
-        model = AutoModelForCausalLM.from_pretrained(
-            BASE_MODEL,
-            quantization_config=bnb_config,
-            device_map="auto",
-        )
-        model = prepare_model_for_kbit_training(model)
-        # Undo the fp32 upcast prepare_model_for_kbit_training applies to all
-        # frozen params: the ~1B-param tied embedding table doesn't need it
-        # since it's frozen, not a LoRA target, and the extra ~2GB doesn't fit
-        # on a 12GB card.
-        for param in model.parameters():
-            if param.dtype == torch.float32 and not param.requires_grad:
-                param.data = param.data.to(torch.bfloat16)
-        torch.cuda.empty_cache()
-    else:
-        model = AutoModelForCausalLM.from_pretrained(
-            BASE_MODEL,
-            torch_dtype=torch.bfloat16,
-            device_map="auto",
-        )
 
-    return model, tokenizer
-
-
-def build_lora_config():
-    # Standard target modules for Gemma-family attention + MLP blocks.
-    # If model.named_modules() shows different proj names for gemma4_unified,
-    # update this list to match (print the names once and check).
-    return LoraConfig(
-        r=16,
-        lora_alpha=32,
-        lora_dropout=0.05,
+    peft_config = LoraConfig(
+        r=LORA_R,
+        lora_alpha=LORA_ALPHA,
+        lora_dropout=LORA_DROPOUT,
         bias="none",
         task_type="CAUSAL_LM",
-        target_modules=[
-            "q_proj", "k_proj", "v_proj", "o_proj",
-            "gate_proj", "up_proj", "down_proj",
-        ],
-    )
-
-
-def formatting_func(example):
-    # SFTTrainer with a chat-template model: apply the tokenizer's chat
-    # template to the "messages" field produced by 01_prepare_dataset.py.
-    return example["messages"]
-
-
-def main():
-    model, tokenizer = load_base_model()
-
-    lora_config = build_lora_config()
-    model = get_peft_model(model, lora_config)
-    model.print_trainable_parameters()
-
-    dataset = load_dataset(
-        "json",
-        data_files={"train": "data/train.jsonl", "validation": "data/val.jsonl"},
+        target_modules=TARGET_MODULES,
     )
 
     sft_config = SFTConfig(
-        output_dir=OUTPUT_DIR,
-        num_train_epochs=NUM_EPOCHS,
-        per_device_train_batch_size=PER_DEVICE_BATCH_SIZE,
-        gradient_accumulation_steps=GRAD_ACCUM_STEPS,
-        learning_rate=LEARNING_RATE,
-        optim=OPTIM,
-        logging_steps=10,
-        save_strategy="epoch",
-        eval_strategy="epoch",
-        bf16=True,
-        max_length=MAX_SEQ_LEN,
+        output_dir=args.output_dir,
+        model_init_kwargs={"dtype": torch.bfloat16},
+        max_length=PACKING_LENGTH if args.packing else MAX_LENGTH,
+        packing=args.packing,
+        num_train_epochs=args.epochs,
+        per_device_train_batch_size=batch_size,
+        per_device_eval_batch_size=batch_size,
+        gradient_accumulation_steps=grad_accum,
         gradient_checkpointing=True,
+        gradient_checkpointing_kwargs={"use_reentrant": False},
+        learning_rate=LEARNING_RATE,
+        lr_scheduler_type="cosine",
+        warmup_ratio=0.03,
+        weight_decay=0.01,
+        max_grad_norm=1.0,
+        bf16=True,
+        optim="paged_adamw_8bit" if four_bit else "adamw_torch_fused",
+        logging_steps=10,
+        eval_strategy="steps",
+        eval_steps=200,
+        save_strategy="steps",
+        save_steps=200,
+        save_total_limit=3,
+        load_best_model_at_end=True,
+        metric_for_best_model="eval_loss",
+        greater_is_better=False,
         report_to="none",
-        packing=False,
+        seed=42,
+        dataset_num_proc=4,
     )
 
     trainer = SFTTrainer(
-        model=model,
+        model=BASE_MODEL,
         args=sft_config,
         train_dataset=dataset["train"],
         eval_dataset=dataset["validation"],
-        formatting_func=formatting_func,
         processing_class=tokenizer,
+        peft_config=peft_config,
+        quantization_config=quantization_config,
     )
+
+    # Sanity check: print one fully-templated example and confirm the prompt
+    # is masked out of the loss. Cheap, and catches template mistakes before
+    # burning GPU hours.
+    sample = trainer.train_dataset[0]
+    if "input_ids" in sample:
+        labels = sample.get("labels") or sample.get("completion_mask")
+        print("\n--- first training sequence (decoded) ---")
+        print(tokenizer.decode(sample["input_ids"])[:800])
+        if labels is not None:
+            supervised = [t for t, keep in zip(sample["input_ids"], labels)
+                          if keep not in (-100, 0)]
+            print("--- tokens the loss is computed on ---")
+            print(tokenizer.decode(supervised)[:400])
+        print("-" * 60 + "\n")
 
     trainer.train()
 
-    trainer.save_model(OUTPUT_DIR)
-    tokenizer.save_pretrained(OUTPUT_DIR)
-    print(f"LoRA adapter saved to {OUTPUT_DIR}")
+    trainer.save_model(args.output_dir)
+    tokenizer.save_pretrained(args.output_dir)
+
+    metrics = trainer.evaluate()
+    print(json.dumps(metrics, indent=2))
+    with open(os.path.join(args.output_dir, "final_metrics.json"), "w",
+              encoding="utf-8") as f:
+        json.dump(metrics, f, indent=2)
+
+    print(f"\nLoRA adapter saved to {args.output_dir}/")
+    print("Next: python 03_test_inference.py")
 
 
 if __name__ == "__main__":
