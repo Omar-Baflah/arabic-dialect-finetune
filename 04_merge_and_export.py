@@ -1,26 +1,10 @@
-"""
-04_merge_and_export.py
+"""Merge the LoRA adapter into the base weights for standalone use or GGUF export.
 
-Merges the trained LoRA adapter into ALLaM's weights and writes a standalone
-model directory (loadable with plain transformers, no PEFT). Run this when you
-want one set of weights to quantize to GGUF for llama.cpp / Ollama / LM Studio.
+Merges on CPU in bf16 by default (about 15 GB of RAM), which avoids merging a
+bf16 adapter into a 4-bit base. GGUF conversion steps are in the README.
 
     python 04_merge_and_export.py
     python 04_merge_and_export.py --push-to-hub <user>/<repo>
-
-Merging is done on CPU in bf16 by default: ~15GB of RAM, no GPU needed, and it
-avoids the accuracy loss you get from merging a bf16 adapter into a 4-bit base.
-
-GGUF afterwards (llama.cpp is not part of this repo):
-
-  git clone https://github.com/ggml-org/llama.cpp
-  cd llama.cpp && pip install -r requirements.txt
-  python convert_hf_to_gguf.py ../allam-saudi-dialect-merged \
-      --outfile allam-saudi-dialect-f16.gguf --outtype f16
-  ./llama-quantize allam-saudi-dialect-f16.gguf allam-saudi-dialect-q8_0.gguf q8_0
-
-ALLaM is a plain LlamaForCausalLM, so any current llama.cpp build handles it —
-no special architecture support needed.
 """
 
 import argparse
@@ -74,7 +58,7 @@ def main():
         tokenizer.push_to_hub(args.push_to_hub, private=args.private)
         print("Upload complete.")
 
-    print("\nNext: convert to GGUF with llama.cpp (see the docstring above).")
+    print("\nNext: convert to GGUF with llama.cpp (see the README).")
 
 
 if __name__ == "__main__":
